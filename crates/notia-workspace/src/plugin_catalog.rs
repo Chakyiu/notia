@@ -683,12 +683,7 @@ fn render_plugin_row(
 ) -> AnyElement {
     let known = known_plugin(&entry.id, cx);
     let installed_version = installed_version(plugins_dir, &entry.id, known.as_ref());
-    let description = known
-        .as_ref()
-        .map(|plugin| plugin.description.as_str())
-        .filter(|text| !text.is_empty())
-        .unwrap_or(entry.description.as_str())
-        .to_string();
+    let description = plugin_description(entry, known.as_ref());
     let author = known
         .as_ref()
         .map(|plugin| plugin.author.as_str())
@@ -953,6 +948,7 @@ fn render_detail(
 ) -> impl IntoElement {
     let version = entry.version.as_deref().unwrap_or("");
     let meta = format!("by {} · v{version} · {}", entry.author, entry.id);
+    let description = plugin_description(entry, known_plugin(&entry.id, cx).as_ref());
     let back_state = state.clone();
     let radius = cx.theme().radius;
 
@@ -977,6 +973,9 @@ fn render_detail(
                 .children(status_tag(control, this_busy, size)),
         )
         .child(div().text_xs().text_color(muted).child(meta))
+        .when(!description.is_empty(), |header| {
+            header.child(div().text_sm().text_color(muted).child(description.clone()))
+        })
         .child(detail_action_row(
             entry,
             control,
@@ -1207,6 +1206,14 @@ fn installed_version(plugins_dir: &Path, id: &str, known: Option<&KnownPlugin>) 
         .map(|plugin| plugin.version.clone())
         .filter(|version| !version.is_empty())
         .unwrap_or_else(|| version_on_disk(&plugins_dir.join(id)))
+}
+
+fn plugin_description(entry: &CatalogEntry, known: Option<&KnownPlugin>) -> String {
+    known
+        .map(|plugin| plugin.description.as_str())
+        .filter(|text| !text.is_empty())
+        .unwrap_or(entry.description.as_str())
+        .to_string()
 }
 
 fn version_on_disk(dir: &Path) -> String {
@@ -2339,10 +2346,10 @@ mod tests {
     };
 
     use super::{
-        CatalogEntry, FolderKind, RowControl, StoreFilter, archive_url, github_url,
+        CatalogEntry, FolderKind, KnownPlugin, RowControl, StoreFilter, archive_url, github_url,
         install_archive, installed_copies, manifest_url, matches_filter, matches_query,
-        parse_catalog, readme_url, remote_is_newer, row_plan, select_updates, store_pane_height,
-        uninstall_plugin,
+        parse_catalog, plugin_description, readme_url, remote_is_newer, row_plan, select_updates,
+        store_pane_height, uninstall_plugin,
     };
     use gpui_kit::px;
 
@@ -2637,5 +2644,31 @@ mod tests {
         assert_eq!(store_pane_height(px(1600.)), px(460.));
         // Short window: still tall enough for a few plugin rows.
         assert_eq!(store_pane_height(px(500.)), px(280.));
+    }
+
+    #[test]
+    fn detail_description_comes_from_the_catalog_or_installed_manifest() {
+        let mut plugin = entry("main");
+        plugin.description = "Catalog summary.".into();
+        assert_eq!(plugin_description(&plugin, None), "Catalog summary.");
+
+        let known = KnownPlugin {
+            description: "Installed summary.".into(),
+            author: "Notia".into(),
+            version: "1.0.0".into(),
+        };
+        assert_eq!(
+            plugin_description(&plugin, Some(&known)),
+            "Installed summary."
+        );
+
+        let without_description = KnownPlugin {
+            description: String::new(),
+            ..known
+        };
+        assert_eq!(
+            plugin_description(&plugin, Some(&without_description)),
+            "Catalog summary."
+        );
     }
 }

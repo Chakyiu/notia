@@ -9,6 +9,15 @@ publish.workspace = true
 [dependencies]
 anyhow.workspace = true
 gpui-kit.workspace = true
+image = { version = "0.25.10", default-features = false, features = [
+    "png",
+    "jpeg",
+    "gif",
+    "webp",
+    "bmp",
+    "tiff",
+    "ico",
+] }
 log.workspace = true
 notia-plugin.workspace = true
 smol = "2"

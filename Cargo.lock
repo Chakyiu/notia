@@ -4553,6 +4553,7 @@ version = "0.2.15"
 dependencies = [
  "anyhow",
  "gpui-kit",
+ "image",
  "log",
  "notia-plugin",
  "smol",

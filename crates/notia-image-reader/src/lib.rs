@@ -2,6 +2,7 @@
 
 extern crate gpui_kit as gpui;
 
+mod annotate;
 mod ui;
 mod viewer;
 

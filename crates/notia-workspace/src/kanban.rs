@@ -22,7 +22,7 @@ use serde::{Deserialize, Serialize};
 
 use notia_plugin::{AppSettings, Notia, core::VaultPath, workspace};
 
-use crate::attachments::image_in_vault;
+use crate::attachments::{self, image_in_vault};
 use crate::reading::{NoteUrl, parse_note_url, to_reading_markdown};
 
 const UNDO_LIMIT: usize = 60;
@@ -1541,17 +1541,22 @@ impl KanbanView {
                 .heading_font_size(|level, _| px(13. + (6 - u32::from(level)).min(4) as f32)),
         )
         .image_source(move |uri| image_in_vault(root.clone(), uri))
-        .on_link_click(move |url, event, window, cx| match parse_note_url(url) {
-            Some(NoteUrl::Note(target)) => {
-                let new_tab = event.modifiers().secondary(cx);
-                workspace::open_link(&target, Some(from.clone()), new_tab, window, cx);
+        .on_link_click(move |url, event, window, cx| {
+            if attachments::image_action_click(url, event, cx) {
+                return;
             }
-            Some(NoteUrl::Tag(tag)) => {
-                Notia::workspace(cx).update(cx, |model, cx| {
-                    model.request_search(format!("tag:#{tag}").into(), cx);
-                });
+            match parse_note_url(url) {
+                Some(NoteUrl::Note(target)) => {
+                    let new_tab = event.modifiers().secondary(cx);
+                    workspace::open_link(&target, Some(from.clone()), new_tab, window, cx);
+                }
+                Some(NoteUrl::Tag(tag)) => {
+                    Notia::workspace(cx).update(cx, |model, cx| {
+                        model.request_search(format!("tag:#{tag}").into(), cx);
+                    });
+                }
+                None => cx.open_url(url),
             }
-            None => cx.open_url(url),
         })
     }
 }

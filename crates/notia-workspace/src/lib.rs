@@ -9,6 +9,7 @@ mod attachments;
 mod canvas;
 mod file_tab;
 mod kanban;
+mod markdown_table;
 mod note_editor;
 mod palette;
 mod palette_settings;

@@ -40,6 +40,8 @@ pub struct EditorSettings {
     pub default_view: ViewMode,
     /// Whether the note button also offers a split of the source and the preview.
     pub split_view: bool,
+    /// Whether a note in preview mode accepts inline block edits.
+    pub preview_editing: bool,
     pub line_numbers: bool,
     /// How long typing must pause before a note is saved.
     pub autosave_delay_ms: u64,
@@ -51,6 +53,7 @@ impl Default for EditorSettings {
         Self {
             default_view: ViewMode::Editing,
             split_view: false,
+            preview_editing: false,
             line_numbers: false,
             autosave_delay_ms: 800,
             tab_size: 4,

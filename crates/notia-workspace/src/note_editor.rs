@@ -9,11 +9,12 @@ use gpui_kit::component::{
     button::{Button, ButtonVariants as _},
     h_flex,
     input::{
-        Editor, EditorState, Input, InputEvent, InputState, Paste, Position, Redo, TabSize, Undo,
+        Editor, EditorState, Escape, Input, InputEvent, InputState, Paste, Position, Redo, TabSize,
+        Undo,
     },
     menu::{DropdownMenu as _, PopupMenuItem},
     notification::Notification,
-    text::{MarkdownExtensions, TextView, TextViewState},
+    text::{MarkdownExtensions, RangeHighlight, TextView, TextViewState},
     v_flex,
 };
 use gpui_kit::{prelude::FluentBuilder as _, *};
@@ -29,6 +30,7 @@ use notia_plugin::{
 use crate::attachments::{self, image_in_vault};
 use crate::canvas::{CanvasEvent, CanvasView};
 use crate::kanban::{KanbanEvent, KanbanView};
+use crate::preview_edit::{self, SourceBlock};
 use crate::reading::{CALLOUTS, NoteUrl, ReadingMarkdown, parse_note_url, to_reading_markdown};
 
 /// Small, so that plugins written in JavaScript hold editor ids exactly.
@@ -41,6 +43,24 @@ pub enum NoteEditorEvent {
     ModeChanged,
     /// The note was renamed or moved.
     Moved,
+}
+
+/// One open inline block editing session in the preview. The block's source
+/// is written through to the note's editor on every change, so the autosave
+/// and undo pipelines see the edits as Edit mode's own.
+struct PreviewEdit {
+    editor: Entity<EditorState>,
+    /// The rendered note before and after the edited block. They hold the
+    /// text the block was opened with, because nothing outside the block can
+    /// change while it is the only thing being edited.
+    before: Entity<TextViewState>,
+    after: Entity<TextViewState>,
+    /// The byte offset in the note's source where the block's replacement
+    /// starts. Only the edited block's length moves during a session.
+    source_start: usize,
+    /// The byte length of the source the editor's content has replaced.
+    applied_len: usize,
+    _subscription: Subscription,
 }
 
 /// One open note: its title, its Markdown source, and its rendered reading
@@ -71,6 +91,10 @@ pub struct NoteEditor {
     pending_edits: Vec<EditorTransaction>,
     /// Format bars contributed by plugins, drawn above the title.
     toolbars: Vec<AnyView>,
+    /// The preview block the user last clicked, ready to be edited.
+    selected_block: Option<SourceBlock>,
+    /// The open inline block editing session, if any.
+    preview_edit: Option<PreviewEdit>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -148,6 +172,8 @@ impl NoteEditor {
             error,
             pending_edits: Vec::new(),
             toolbars: Vec::new(),
+            selected_block: None,
+            preview_edit: None,
             _subscriptions: subscriptions,
         }
     }
@@ -248,6 +274,7 @@ impl NoteEditor {
         if mode == self.mode {
             return;
         }
+        self.end_preview_edit(cx);
         if mode.shows_preview() && self.reading_stale {
             self.refresh_reading(cx);
         }
@@ -438,7 +465,10 @@ impl NoteEditor {
 
     fn mark_edited(&mut self, cx: &mut Context<Self>) {
         self.dirty = true;
-        if self.mode.shows_preview() {
+        if self.mode.shows_preview() && self.preview_edit.is_none() {
+            // While a block is edited in the preview, the blocks before and
+            // after it cannot change, so their rendered sections stay as
+            // they are; the reading view is rebuilt when the session ends.
             self.refresh_reading(cx);
         } else {
             self.reading_stale = true;
@@ -457,6 +487,189 @@ impl NoteEditor {
         self.reading
             .update(cx, |reading, cx| reading.set_text(&text, cx));
         self.reading_stale = false;
+    }
+
+    /// Whether this note currently allows inline editing in the preview.
+    fn preview_editing(&self, cx: &App) -> bool {
+        AppSettings::global(cx).editor.preview_editing
+            && self.mode == ViewMode::Reading
+            && !self.is_board()
+    }
+
+    /// A click in the reading view. With the setting on, a click that placed
+    /// only a caret selects the block under it; the pencil button, Enter, or
+    /// F2 then opens it. A drag selection is left alone for copying. While a
+    /// block is being edited, a click outside its editor ends the session.
+    fn on_preview_click(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.preview_editing(cx) {
+            return;
+        }
+        if self.preview_edit.is_some() {
+            self.end_preview_edit(cx);
+            return;
+        }
+        let Some(range) = self.reading.read(cx).selected_source_range() else {
+            // Nothing under the click. In an empty note, open the one empty
+            // paragraph so a note can be written without leaving Preview.
+            if self.text(cx).trim().is_empty() {
+                self.open_preview_edit(None, window, cx);
+            }
+            return;
+        };
+        let source = self.text(cx).to_string();
+        let blocks = preview_edit::source_blocks(&source);
+        let line = self.reading_markdown.line_at(range.start);
+        let Some(block) = line.and_then(|line| preview_edit::block_at(&blocks, line)) else {
+            return;
+        };
+        self.select_preview_block(block, cx);
+    }
+
+    /// Highlights the block a click selected and offers it for editing.
+    fn select_preview_block(&mut self, block: SourceBlock, cx: &mut Context<Self>) {
+        self.selected_block = Some(block);
+        let highlight = self
+            .reading_markdown
+            .line_range(block.start_line)
+            .zip(self.reading_markdown.line_range(block.end_line))
+            .map(|(start, end)| start.start..end.end)
+            .and_then(|source| self.reading.read(cx).rendered_text().range_for_source(source));
+        let background = cx.theme().accent.opacity(0.35);
+        self.reading.update(cx, |reading, cx| {
+            if let Some(range) = highlight {
+                _ = reading.set_range_highlights([RangeHighlight::new(range, background)], cx);
+            } else {
+                reading.clear_range_highlights(cx);
+            }
+        });
+        cx.notify();
+    }
+
+    fn clear_preview_block(&mut self, cx: &mut Context<Self>) {
+        if self.selected_block.take().is_some() {
+            self.reading
+                .update(cx, |reading, cx| reading.clear_range_highlights(cx));
+            cx.notify();
+        }
+    }
+
+    /// Opens the selected block, or a click's block, in an inline editor.
+    /// `None` edits a new empty paragraph at the end of the note.
+    fn open_preview_edit(
+        &mut self,
+        block: Option<SourceBlock>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.preview_edit.is_some() {
+            return;
+        }
+        self.clear_preview_block(cx);
+        let source = self.text(cx).to_string();
+        let lines = source.lines().count();
+        let (source_range, start_line, end_line) = match block {
+            Some(block) => (
+                preview_edit::byte_range_of_lines(
+                    &source,
+                    block.start_line..block.end_line + 1,
+                ),
+                block.start_line,
+                block.end_line,
+            ),
+            None => (source.len()..source.len(), lines, lines),
+        };
+        let block_source = source[source_range.clone()].to_string();
+
+        // The split positions address the transformed text the view renders;
+        // the line map keeps them aligned with the source lines of the block.
+        let reading_text = self.reading_markdown.text.clone();
+        let before_end = self
+            .reading_markdown
+            .line_range(start_line)
+            .map_or(0, |range| range.start);
+        let after_start = self
+            .reading_markdown
+            .line_range(end_line)
+            .map_or(reading_text.len(), |range| {
+                (range.end + 1).min(reading_text.len())
+            })
+            .max(before_end);
+        let before_text = reading_text[..before_end].to_string();
+        let after_text = reading_text[after_start..].to_string();
+
+        let settings = AppSettings::global(cx).editor.clone();
+        let editor = cx.new(|cx| {
+            EditorState::new(window, cx)
+                .language("markdown")
+                .line_number(false)
+                .tab_size(TabSize {
+                    tab_size: settings.tab_size,
+                    hard_tabs: false,
+                })
+                .default_value(block_source)
+        });
+        let subscription = cx.subscribe_in(&editor, window, Self::on_preview_edit_event);
+        let before = cx.new(|cx| TextViewState::markdown(&before_text, cx));
+        let after = cx.new(|cx| TextViewState::markdown(&after_text, cx));
+        editor.update(cx, |editor, cx| editor.focus(window, cx));
+        self.preview_edit = Some(PreviewEdit {
+            editor,
+            before,
+            after,
+            source_start: source_range.start,
+            applied_len: source_range.end - source_range.start,
+            _subscription: subscription,
+        });
+        cx.notify();
+    }
+
+    /// Opens the block the user selected in the preview, when there is one.
+    fn open_selected_block(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(block) = self.selected_block {
+            self.open_preview_edit(Some(block), window, cx);
+        }
+    }
+
+    /// Applies the inline editor's text to the note's source. The replaced
+    /// range never moves: the session only rewrites its own block, so its
+    /// start stays fixed and its length tracks the editor's content.
+    fn write_through(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let editor = self.editor.clone();
+        let Some(session) = self.preview_edit.as_mut() else {
+            return;
+        };
+        let value = session.editor.read(cx).value().to_string();
+        let range = session.source_start..session.source_start + session.applied_len;
+        session.applied_len = value.len();
+        editor.update(cx, |editor, cx| {
+            editor.set_selected_range(range, cx);
+            editor.replace(value, window, cx);
+        });
+    }
+
+    fn on_preview_edit_event(
+        &mut self,
+        _: &Entity<EditorState>,
+        event: &InputEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match event {
+            InputEvent::Change => self.write_through(window, cx),
+            InputEvent::PressEnter { secondary: true, .. } => self.end_preview_edit(cx),
+            InputEvent::Blur => self.end_preview_edit(cx),
+            _ => {}
+        }
+    }
+
+    /// Closes the inline editor, if one is open. The text is already in the
+    /// note's source through write-through, so nothing is discarded; the
+    /// reading view is rebuilt around the edited block.
+    fn end_preview_edit(&mut self, cx: &mut Context<Self>) {
+        if self.preview_edit.take().is_some() {
+            self.clear_preview_block(cx);
+            self.refresh_reading(cx);
+        }
     }
 
     fn on_editor_event(
@@ -545,6 +758,7 @@ impl NoteEditor {
                 if *text != *self.text(cx) {
                     // They were made to the text being replaced.
                     self.pending_edits.clear();
+                    self.end_preview_edit(cx);
                     self.editor.update(cx, |editor, cx| {
                         editor.set_value(text.to_string(), window, cx)
                     });
@@ -566,6 +780,12 @@ impl NoteEditor {
         });
         if !settings.split_view && self.mode == ViewMode::Half {
             self.set_mode(ViewMode::Editing, window, cx);
+        }
+        if !settings.preview_editing {
+            // Turning the setting off ends a session but keeps its text,
+            // which write-through already put into the note.
+            self.end_preview_edit(cx);
+            self.clear_preview_block(cx);
         }
     }
 
@@ -666,10 +886,25 @@ impl NoteEditor {
         root: std::path::PathBuf,
         half: bool,
     ) -> impl IntoElement {
+        self.reading_element(&self.reading, appearance, root, true, half)
+    }
+
+    /// The reading view of one text state, with the note's links, images,
+    /// and typography. The inline editing session renders the blocks before
+    /// and after its editor with the same element, so they read exactly
+    /// like the whole note does.
+    fn reading_element(
+        &self,
+        state: &Entity<TextViewState>,
+        appearance: &EditorAppearance,
+        root: std::path::PathBuf,
+        scrollable: bool,
+        half: bool,
+    ) -> impl IntoElement {
         let from = self.path.clone();
-        TextView::new(&self.reading)
+        TextView::new(state)
             .markdown_extensions(self.extensions.clone())
-            .scrollable(true)
+            .scrollable(scrollable)
             .selectable(true)
             .image_source(move |uri| image_in_vault(root.clone(), uri))
             .on_link_click(move |url, event, window, cx| {
@@ -692,11 +927,87 @@ impl NoteEditor {
             .font_family(appearance.font_family.clone())
             .text_size(appearance.font_size)
             .line_height(relative(appearance.line_height))
-            .size_full()
+            .when(scrollable, |view| view.size_full())
+            .when(!scrollable, |view| view.w_full())
             // Padding belongs on the sides only. Bottom padding insets the
-            // virtual list, so the last lines sit under a blank bar.
-            .when(half, |view| view.px_4())
-            .when(!half, |view| view.px_8())
+            // virtual list, so the last lines sit under a blank bar. The
+            // inline session's sections take no padding of their own; the
+            // scrolling container they stack in carries it.
+            .when(scrollable && half, |view| view.px_4())
+            .when(scrollable && !half, |view| view.px_8())
+    }
+
+    /// The preview body of Reading mode: the reading view, or the inline
+    /// editing session's three parts — the rendered blocks before and after
+    /// and the editor of the open block — scrolling as one. With the setting
+    /// on, clicks in the preview select a block to edit.
+    fn render_reading_mode(
+        &self,
+        appearance: &EditorAppearance,
+        root: std::path::PathBuf,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let editing = AppSettings::global(cx).editor.preview_editing && !self.is_board();
+        let body: AnyElement = if let Some(session) = &self.preview_edit {
+            let before = self
+                .reading_element(&session.before, appearance, root.clone(), false, false)
+                .into_any_element();
+            let after = self
+                .reading_element(&session.after, appearance, root.clone(), false, false)
+                .into_any_element();
+            div()
+                .id(("preview-edit-scroll", self.id.as_u64()))
+                .size_full()
+                .overflow_y_scroll()
+                .px_8()
+                .child(before)
+                .child(
+                    // Clicks inside the editor are not clicks outside it; the
+                    // container's own click ends the session. Escape ends it
+                    // too, unless the editor consumes the key first.
+                    div()
+                        .id(("preview-edit-block-editor", self.id.as_u64()))
+                        .w_full()
+                        .on_click(|_, _, cx| cx.stop_propagation())
+                        .on_action(cx.listener(|this, _: &Escape, _, cx| {
+                            this.end_preview_edit(cx);
+                        }))
+                        .child(Editor::new(&session.editor).appearance(false).w_full()),
+                )
+                .child(after)
+                .into_any_element()
+        } else {
+            self.render_reading(appearance, root, false).into_any_element()
+        };
+        div()
+            .id(("note-reading", self.id.as_u64()))
+            .relative()
+            .size_full()
+            .when(editing, |this| {
+                this.on_click(cx.listener(|this, _, window, cx| {
+                    this.on_preview_click(window, cx)
+                }))
+            })
+            .child(body)
+            .when(editing && self.selected_block.is_some() && self.preview_edit.is_none(), |this| {
+                this.child(
+                    div()
+                        .absolute()
+                        .top_2()
+                        .right_2()
+                        .child(
+                            Button::new(("preview-edit-block", self.id.as_u64()))
+                                .icon(Icon::new(Lucide::Pencil))
+                                .outline()
+                                .small()
+                                .tooltip("Edit this block")
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    cx.stop_propagation();
+                                    this.open_selected_block(window, cx);
+                                })),
+                        ),
+                )
+            })
     }
 }
 
@@ -756,7 +1067,7 @@ impl Render for NoteEditor {
                         .into_any_element()
                 }
                 ViewMode::Reading => self
-                    .render_reading(&appearance, root, false)
+                    .render_reading_mode(&appearance, root, cx)
                     .into_any_element(),
             }
         };
@@ -765,6 +1076,18 @@ impl Render for NoteEditor {
             .id(("note-editor", self.id.as_u64()))
             .key_context("NoteEditor")
             .track_focus(&self.focus_handle)
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                // The preview's caret is the note itself, so Enter and F2
+                // reach here when a selected block waits to be edited.
+                let key = event.keystroke.key.as_str();
+                if matches!(key, "enter" | "f2")
+                    && this.mode == ViewMode::Reading
+                    && this.selected_block.is_some()
+                    && this.preview_edit.is_none()
+                {
+                    this.open_selected_block(window, cx);
+                }
+            }))
             .on_action(cx.listener(|this, _: &Paste, window, cx| {
                 // The editor handles paste while it is on screen. In preview
                 // the note itself is focused, so the image is saved here.

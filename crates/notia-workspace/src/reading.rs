@@ -56,6 +56,17 @@ impl ReadingMarkdown {
             .map_or(self.text.len(), |next| next.saturating_sub(1).max(start));
         Some(start..end)
     }
+
+    /// The 0-based source line whose rendered output covers byte `position`
+    /// of [`Self::text`], or the last line past its end. Empty text has no
+    /// line.
+    pub fn line_at(&self, position: usize) -> Option<usize> {
+        if self.line_starts.is_empty() {
+            return None;
+        }
+        let line = self.line_starts.partition_point(|start| *start <= position);
+        Some(line.saturating_sub(1).min(self.line_starts.len() - 1))
+    }
 }
 
 /// Where an in-app link points.

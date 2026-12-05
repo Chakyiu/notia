@@ -505,6 +505,20 @@ fn editor_page(cx: &App) -> SettingPage {
             )
             .description("Edit shows the Markdown. Preview shows the rendered note."),
             SettingItem::new(
+                "Allow editing in preview mode",
+                SettingField::switch(
+                    |cx: &App| AppSettings::global(cx).editor.preview_editing,
+                    |value: bool, cx: &mut App| {
+                        AppSettings::update(cx, |settings| {
+                            settings.editor.preview_editing = value
+                        });
+                    },
+                ),
+            )
+            .description(
+                "Edit the rendered note without leaving Preview. Changes are written to the Markdown file automatically.",
+            ),
+            SettingItem::new(
                 "Show line numbers",
                 SettingField::switch(
                     |cx: &App| AppSettings::global(cx).editor.line_numbers,

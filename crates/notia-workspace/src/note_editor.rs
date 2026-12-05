@@ -9,9 +9,10 @@ use gpui_kit::component::{
     button::{Button, ButtonVariants as _},
     h_flex,
     input::{
-        Editor, EditorState, Input, InputEvent, InputState, Paste, Position, Redo, TabSize, Undo,
+        Editor, EditorState, Escape, Input, InputEvent, InputState, Paste, Position, Redo, TabSize,
+        Undo,
     },
-    menu::{DropdownMenu as _, PopupMenuItem},
+    menu::{DropdownMenu as _, PopupMenu, PopupMenuItem},
     notification::Notification,
     text::{MarkdownExtensions, TextView, TextViewState},
     v_flex,
@@ -29,6 +30,7 @@ use notia_plugin::{
 use crate::attachments::{self, image_in_vault};
 use crate::canvas::{CanvasEvent, CanvasView};
 use crate::kanban::{KanbanEvent, KanbanView};
+use crate::markdown_table::{TableAction, hit_table};
 use crate::reading::{CALLOUTS, NoteUrl, ReadingMarkdown, parse_note_url, to_reading_markdown};
 
 /// Small, so that plugins written in JavaScript hold editor ids exactly.
@@ -41,6 +43,112 @@ pub enum NoteEditorEvent {
     ModeChanged,
     /// The note was renamed or moved.
     Moved,
+}
+
+struct TableMenu {
+    menu: Entity<PopupMenu>,
+    key: (usize, usize, usize),
+    _dismiss: Subscription,
+}
+
+struct TableMenuElement {
+    editor: Entity<EditorState>,
+    menu: Entity<PopupMenu>,
+    content: Option<AnyElement>,
+}
+
+impl Element for TableMenuElement {
+    type RequestLayoutState = ();
+    type PrepaintState = ();
+
+    fn id(&self) -> Option<ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, Self::RequestLayoutState) {
+        let layout_id = window.request_layout(Style::default(), [], cx);
+        (layout_id, ())
+    }
+
+    fn prepaint(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        _bounds: Bounds<Pixels>,
+        _request_layout: &mut Self::RequestLayoutState,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        self.content = None;
+        let state = self.editor.read(cx);
+        let text = state.value();
+        let Some(hit) = hit_table(&text, selection_of(state).head) else {
+            return;
+        };
+        let Some(target) = state.range_to_bounds(&hit.header_anchor_range()) else {
+            return;
+        };
+        let viewport = state.input_bounds();
+        let gap = px(8.);
+        let mut content = div().child(self.menu.clone()).into_any_element();
+        let size = content.layout_as_root(AvailableSpace::min_size(), window, cx);
+
+        let mut x = target.left();
+        if x + size.width > viewport.right() - gap {
+            x = viewport.right() - gap - size.width;
+        }
+        if x < viewport.left() + gap {
+            x = viewport.left() + gap;
+        }
+
+        let mut y = target.top() - gap - size.height;
+        if y < viewport.top() {
+            y = target.bottom() + gap;
+        }
+        let window_bottom = window.viewport_size().height - gap;
+        if y + size.height > window_bottom {
+            y = window_bottom - size.height;
+        }
+        if y < gap {
+            y = gap;
+        }
+
+        content.prepaint_at(point(x, y), window, cx);
+        self.content = Some(content);
+    }
+
+    fn paint(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        _bounds: Bounds<Pixels>,
+        _request_layout: &mut Self::RequestLayoutState,
+        _prepaint: &mut Self::PrepaintState,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        if let Some(content) = self.content.as_mut() {
+            content.paint(window, cx);
+        }
+    }
+}
+
+impl IntoElement for TableMenuElement {
+    type Element = Self;
+
+    fn into_element(self) -> Self::Element {
+        self
+    }
 }
 
 /// One open note: its title, its Markdown source, and its rendered reading
@@ -71,6 +179,9 @@ pub struct NoteEditor {
     pending_edits: Vec<EditorTransaction>,
     /// Format bars contributed by plugins, drawn above the title.
     toolbars: Vec<AnyView>,
+    table_menu: Option<TableMenu>,
+    table_menu_dismissed: Option<usize>,
+    table_ui_was_unfocused: bool,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -113,6 +224,14 @@ impl NoteEditor {
 
         let mut subscriptions = vec![
             cx.subscribe_in(&editor, window, Self::on_editor_event),
+            cx.observe(&editor, |this, _, cx| {
+                if this.table_context_key(cx).is_some()
+                    || this.table_menu.is_some()
+                    || this.table_menu_dismissed.is_some()
+                {
+                    cx.notify();
+                }
+            }),
             cx.subscribe_in(&title, window, Self::on_title_event),
             cx.subscribe_in(&vault, window, Self::on_vault_event),
             cx.observe_global_in::<AppSettings>(window, Self::apply_settings),
@@ -148,6 +267,9 @@ impl NoteEditor {
             error,
             pending_edits: Vec::new(),
             toolbars: Vec::new(),
+            table_menu: None,
+            table_menu_dismissed: None,
+            table_ui_was_unfocused: false,
             _subscriptions: subscriptions,
         }
     }
@@ -463,11 +585,18 @@ impl NoteEditor {
         &mut self,
         _: &Entity<EditorState>,
         event: &InputEvent,
-        _: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if matches!(event, InputEvent::Change) {
-            self.mark_edited(cx);
+        match event {
+            InputEvent::Change => self.mark_edited(cx),
+            InputEvent::Focus => cx.notify(),
+            InputEvent::Blur if !self.table_menu_focused(window, cx) => {
+                self.table_ui_was_unfocused = true;
+                self.close_table_menu();
+                cx.notify();
+            }
+            _ => {}
         }
     }
 
@@ -567,6 +696,170 @@ impl NoteEditor {
         if !settings.split_view && self.mode == ViewMode::Half {
             self.set_mode(ViewMode::Editing, window, cx);
         }
+    }
+
+    fn selection_head(&self, cx: &App) -> usize {
+        selection_of(self.editor.read(cx)).head
+    }
+
+    fn table_context_key(&self, cx: &App) -> Option<((usize, usize, usize), usize)> {
+        if self.is_board() || self.mode == ViewMode::Reading {
+            return None;
+        }
+        let state = self.editor.read(cx);
+        let text = state.value();
+        let selection = selection_of(state);
+        hit_table(&text, selection.head).map(|hit| (hit.menu_key(), selection.head))
+    }
+
+    fn table_menu_focused(&self, window: &Window, cx: &App) -> bool {
+        self.table_menu.as_ref().is_some_and(|open| {
+            open.menu
+                .read(cx)
+                .focus_handle(cx)
+                .contains_focused(window, cx)
+        })
+    }
+
+    fn close_table_menu(&mut self) {
+        self.table_menu = None;
+    }
+
+    fn dismiss_table_menu(&mut self, cx: &mut Context<Self>) {
+        self.table_menu_dismissed = Some(self.selection_head(cx));
+        let was_open = self.table_menu.take().is_some();
+        if was_open {
+            cx.notify();
+        }
+    }
+
+    fn sync_table_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.is_board() || self.mode == ViewMode::Reading {
+            self.close_table_menu();
+            return;
+        }
+        let focused = {
+            let state = self.editor.read(cx);
+            state.focus_handle(cx).contains_focused(window, cx)
+                || self.table_menu_focused(window, cx)
+        };
+        if !focused {
+            self.table_ui_was_unfocused = true;
+            self.close_table_menu();
+            return;
+        }
+        if self.table_ui_was_unfocused {
+            self.table_ui_was_unfocused = false;
+            self.table_menu_dismissed = None;
+        }
+        let context = {
+            let state = self.editor.read(cx);
+            let text = state.value();
+            let selection = selection_of(state);
+            hit_table(&text, selection.head).map(|hit| (hit, selection.head))
+        };
+        let Some((hit, head)) = context else {
+            self.close_table_menu();
+            self.table_menu_dismissed = None;
+            return;
+        };
+        if self.table_menu_dismissed == Some(head) {
+            self.close_table_menu();
+            return;
+        }
+        if self
+            .table_menu_dismissed
+            .is_some_and(|dismissed| dismissed != head)
+        {
+            self.table_menu_dismissed = None;
+        }
+        let key = hit.menu_key();
+        if self.table_menu.as_ref().is_some_and(|open| open.key == key) {
+            return;
+        }
+        self.open_table_menu(&hit, key, window, cx);
+    }
+
+    fn open_table_menu(
+        &mut self,
+        hit: &crate::markdown_table::TableHit,
+        key: (usize, usize, usize),
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let items = [
+            (TableAction::InsertColumnLeft, "Insert column left"),
+            (TableAction::InsertColumnRight, "Insert column right"),
+            (TableAction::DeleteColumn, "Delete column"),
+            (TableAction::AlignLeft, "Align left"),
+            (TableAction::AlignCenter, "Align center"),
+            (TableAction::AlignRight, "Align right"),
+            (TableAction::InsertRowBelowHeader, "Insert row below header"),
+            (TableAction::DeleteCurrentRow, "Delete current row"),
+        ]
+        .map(|(action, label)| (action, label, hit.action_enabled(action)));
+        let note = cx.entity();
+        let editor_focus = self.editor.read(cx).focus_handle(cx);
+        let menu = PopupMenu::build(window, cx, move |menu, _, _| {
+            let mut menu = menu.action_context(editor_focus);
+            for (action, label, enabled) in items {
+                let note = note.clone();
+                menu = menu.item(PopupMenuItem::new(label).disabled(!enabled).on_click(
+                    move |_, window, cx| {
+                        note.update(cx, |this, cx| this.apply_table_action(action, window, cx));
+                    },
+                ));
+            }
+            menu
+        });
+        let dismiss = cx.subscribe(&menu, |this, _, _: &DismissEvent, cx| {
+            this.table_menu_dismissed = Some(this.selection_head(cx));
+            this.table_menu = None;
+            cx.notify();
+        });
+        self.table_menu = Some(TableMenu {
+            menu,
+            key,
+            _dismiss: dismiss,
+        });
+        cx.defer_in(window, |_, _, cx| cx.notify());
+    }
+
+    fn apply_table_action(
+        &mut self,
+        action: TableAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.apply_edits(window, cx);
+        let hit = {
+            let state = self.editor.read(cx);
+            let text = state.value();
+            hit_table(&text, selection_of(state).head)
+        };
+        if let Some(hit) = hit
+            && let Some(transaction) = hit.transaction(action)
+        {
+            match self.queue_edit(transaction, cx) {
+                Ok(()) => self.apply_edits(window, cx),
+                Err(error) => log::warn!("could not edit the table in {}: {error:#}", self.path),
+            }
+        }
+        self.editor
+            .update(cx, |editor, cx| editor.focus(window, cx));
+    }
+
+    fn render_table_menu(&self) -> Option<AnyElement> {
+        let open = self.table_menu.as_ref()?;
+        Some(
+            deferred(TableMenuElement {
+                editor: self.editor.clone(),
+                menu: open.menu.clone(),
+                content: None,
+            })
+            .with_priority(100)
+            .into_any_element(),
+        )
     }
 
     /// The mode button and the note menu beside it. One click moves to the
@@ -708,6 +1001,7 @@ impl Focusable for NoteEditor {
 
 impl Render for NoteEditor {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.sync_table_menu(window, cx);
         let appearance = EditorAppearance::global(cx).clone();
         let theme = cx.theme();
         let (danger, muted) = (theme.danger, theme.muted_foreground);
@@ -765,6 +1059,12 @@ impl Render for NoteEditor {
             .id(("note-editor", self.id.as_u64()))
             .key_context("NoteEditor")
             .track_focus(&self.focus_handle)
+            .on_action(cx.listener(|this, _: &Escape, _, cx| {
+                if this.table_menu.is_some() {
+                    this.dismiss_table_menu(cx);
+                    cx.stop_propagation();
+                }
+            }))
             .on_action(cx.listener(|this, _: &Paste, window, cx| {
                 // The editor handles paste while it is on screen. In preview
                 // the note itself is focused, so the image is saved here.
@@ -844,6 +1144,7 @@ impl Render for NoteEditor {
                             .child(div().flex_1().min_h_0().child(body)),
                     ),
             )
+            .children(self.render_table_menu())
     }
 }
 

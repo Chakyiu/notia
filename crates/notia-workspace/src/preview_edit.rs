@@ -84,11 +84,7 @@ fn fence_open(line: &str) -> Option<(char, usize)> {
 
 fn is_heading(trimmed: &str) -> bool {
     let hashes = trimmed.chars().take_while(|&ch| ch == '#').count();
-    (1..=6).contains(&hashes)
-        && trimmed[hashes..]
-            .chars()
-            .next()
-            .is_none_or(|ch| ch == ' ')
+    (1..=6).contains(&hashes) && trimmed[hashes..].chars().next().is_none_or(|ch| ch == ' ')
 }
 
 fn is_rule(trimmed: &str) -> bool {
@@ -229,7 +225,13 @@ pub fn block_at(blocks: &[SourceBlock], line: usize) -> Option<SourceBlock> {
         .iter()
         .copied()
         .find(|block| block.start_line <= line && line <= block.end_line)
-        .or_else(|| blocks.iter().copied().filter(|b| b.start_line <= line).last())
+        .or_else(|| {
+            blocks
+                .iter()
+                .copied()
+                .filter(|b| b.start_line <= line)
+                .last()
+        })
         .or_else(|| blocks.first().copied())
 }
 

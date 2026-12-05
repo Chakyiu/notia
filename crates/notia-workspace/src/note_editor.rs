@@ -533,7 +533,12 @@ impl NoteEditor {
             .line_range(block.start_line)
             .zip(self.reading_markdown.line_range(block.end_line))
             .map(|(start, end)| start.start..end.end)
-            .and_then(|source| self.reading.read(cx).rendered_text().range_for_source(source));
+            .and_then(|source| {
+                self.reading
+                    .read(cx)
+                    .rendered_text()
+                    .range_for_source(source)
+            });
         let background = cx.theme().accent.opacity(0.35);
         self.reading.update(cx, |reading, cx| {
             if let Some(range) = highlight {
@@ -569,10 +574,7 @@ impl NoteEditor {
         let lines = source.lines().count();
         let (source_range, start_line, end_line) = match block {
             Some(block) => (
-                preview_edit::byte_range_of_lines(
-                    &source,
-                    block.start_line..block.end_line + 1,
-                ),
+                preview_edit::byte_range_of_lines(&source, block.start_line..block.end_line + 1),
                 block.start_line,
                 block.end_line,
             ),
@@ -656,7 +658,9 @@ impl NoteEditor {
     ) {
         match event {
             InputEvent::Change => self.write_through(window, cx),
-            InputEvent::PressEnter { secondary: true, .. } => self.end_preview_edit(cx),
+            InputEvent::PressEnter {
+                secondary: true, ..
+            } => self.end_preview_edit(cx),
             InputEvent::Blur => self.end_preview_edit(cx),
             _ => {}
         }
@@ -977,25 +981,22 @@ impl NoteEditor {
                 .child(after)
                 .into_any_element()
         } else {
-            self.render_reading(appearance, root, false).into_any_element()
+            self.render_reading(appearance, root, false)
+                .into_any_element()
         };
         div()
             .id(("note-reading", self.id.as_u64()))
             .relative()
             .size_full()
             .when(editing, |this| {
-                this.on_click(cx.listener(|this, _, window, cx| {
-                    this.on_preview_click(window, cx)
-                }))
+                this.on_click(cx.listener(|this, _, window, cx| this.on_preview_click(window, cx)))
             })
             .child(body)
-            .when(editing && self.selected_block.is_some() && self.preview_edit.is_none(), |this| {
-                this.child(
-                    div()
-                        .absolute()
-                        .top_2()
-                        .right_2()
-                        .child(
+            .when(
+                editing && self.selected_block.is_some() && self.preview_edit.is_none(),
+                |this| {
+                    this.child(
+                        div().absolute().top_2().right_2().child(
                             Button::new(("preview-edit-block", self.id.as_u64()))
                                 .icon(Icon::new(Lucide::Pencil))
                                 .outline()
@@ -1006,8 +1007,9 @@ impl NoteEditor {
                                     this.open_selected_block(window, cx);
                                 })),
                         ),
-                )
-            })
+                    )
+                },
+            )
     }
 }
 

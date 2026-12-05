@@ -7,7 +7,7 @@ use gpui_kit::component::{
     button::{Button, ButtonVariants as _},
     h_flex,
     kbd::Kbd,
-    menu::{ContextMenuExt as _, PopupMenu},
+    menu::{ContextMenuExt as _, PopupMenu, PopupMenuItem},
     resizable::{HandleEdge, resize_handle},
     status_bar::StatusBar,
     tab::{Tab, TabBar},
@@ -15,8 +15,9 @@ use gpui_kit::component::{
 };
 use gpui_kit::{prelude::FluentBuilder as _, *};
 use notia_plugin::{
-    PanelPlacement,
+    OpenOptions, PanelPlacement,
     actions::{NewNote, OpenQuickSwitcher, OpenSettings, WORKSPACE_CONTEXT},
+    core::VaultPath,
     note_tooltip,
 };
 
@@ -672,6 +673,38 @@ impl Render for Workspace {
 }
 
 impl Workspace {
+    pub(crate) fn open_image_menu(
+        &mut self,
+        path: VaultPath,
+        position: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let workspace = cx.entity();
+        let menu = PopupMenu::build(window, cx, move |menu, _, _| {
+            menu.item(
+                PopupMenuItem::new("Edit image").on_click(move |_, window, cx| {
+                    workspace.update(cx, |this, cx| {
+                        this.open_note(path.clone(), OpenOptions::new(), window, cx);
+                    });
+                }),
+            )
+        });
+        let dismiss = cx.subscribe(&menu, |this, _, _: &DismissEvent, cx| {
+            if let Some(open) = &mut this.tab_menu {
+                open.menu = None;
+            }
+            cx.notify();
+        });
+        menu.focus_handle(cx).focus(window, cx);
+        self.tab_menu = Some(OpenMenu {
+            menu: Some(menu),
+            position,
+            _dismiss: dismiss,
+        });
+        cx.notify();
+    }
+
     pub(super) fn open_tab_menu(
         &mut self,
         pane: EditorPane,

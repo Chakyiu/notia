@@ -7,8 +7,18 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+ab_glyph = { version = "0.2.32", default-features = false, features = ["std"] }
 anyhow.workspace = true
 gpui-kit.workspace = true
+image = { version = "0.25.10", default-features = false, features = [
+    "png",
+    "jpeg",
+    "gif",
+    "webp",
+    "bmp",
+    "tiff",
+    "ico",
+] }
 log.workspace = true
 notia-plugin.workspace = true
 smol = "2"

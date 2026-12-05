@@ -7,6 +7,7 @@
 
 /// The scheme of in-app link URLs.
 const SCHEME: &str = "notia://";
+const IMAGE_PREFIX: &str = "notia://image/";
 
 /// Callout types the reading view draws as surfaces.
 pub const CALLOUTS: &[&str] = &[
@@ -73,6 +74,11 @@ pub fn parse_note_url(url: &str) -> Option<NoteUrl> {
         rest.strip_prefix("tag/")
             .map(|tag| NoteUrl::Tag(percent_decode(tag)))
     }
+}
+
+/// The vault path carried by the link wrapped around a rendered image.
+pub fn parse_image_url(url: &str) -> Option<String> {
+    url.strip_prefix(IMAGE_PREFIX).map(percent_decode)
 }
 
 pub fn to_reading_markdown(source: &str) -> ReadingMarkdown {
@@ -155,6 +161,10 @@ fn transform_inline(line: &str, out: &mut String) {
             let len = 1 + rest[1..].chars().next().map_or(0, char::len_utf8);
             out.push_str(&rest[..len]);
             len
+        } else if previous != Some('[')
+            && let Some(len) = markdown_image(rest, out)
+        {
+            len
         } else if let Some(len) = wikilink(rest, out) {
             len
         } else if ch == '#'
@@ -186,6 +196,59 @@ fn transform_inline(line: &str, out: &mut String) {
         previous = rest[..consumed].chars().next_back();
         rest = &rest[consumed..];
     }
+}
+
+/// Wraps a vault image in an in-app link, so its right-click can offer image
+/// actions while the image itself renders exactly as written.
+fn markdown_image(rest: &str, out: &mut String) -> Option<usize> {
+    if !rest.starts_with("![") {
+        return None;
+    }
+    let alt_end = 2 + rest[2..].find(']')?;
+    if rest[alt_end + 1..].strip_prefix('(').is_none() {
+        return None;
+    }
+    let target_start = alt_end + 2;
+    let close = target_start + rest[target_start..].find(')')?;
+    let target = image_destination(&rest[target_start..close])?;
+    if target.is_empty()
+        || target.starts_with("http:")
+        || target.starts_with("https:")
+        || target.starts_with("data:")
+        || target.starts_with("notia:")
+    {
+        return None;
+    }
+    let original = &rest[..close + 1];
+    out.push_str(&format!(
+        "[{original}]({IMAGE_PREFIX}{})",
+        percent_encode_image_target(target)
+    ));
+    Some(close + 1)
+}
+
+fn image_destination(raw: &str) -> Option<&str> {
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    if let Some(angle) = raw.strip_prefix('<') {
+        return angle.find('>').map(|end| &angle[..end]);
+    }
+    raw.split_whitespace().next()
+}
+
+fn percent_encode_image_target(text: &str) -> String {
+    let mut encoded = String::with_capacity(text.len());
+    for byte in text.bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' | b'/' | b'%' => {
+                encoded.push(byte as char)
+            }
+            _ => encoded.push_str(&format!("%{byte:02X}")),
+        }
+    }
+    encoded
 }
 
 /// Rewrites a wikilink or embed at the start of `rest`, returning how many
@@ -290,6 +353,30 @@ mod tests {
             reading.text,
             "`[[x]] #y`\n```\n[[z]] #w\n```\n[#after](notia://tag/after)"
         );
+    }
+
+    #[test]
+    fn wraps_vault_images_for_image_actions() {
+        let reading = to_reading_markdown(
+            "![](attachments/Pasted%20image.png)\n![pixel](<media/a b.png> \"A pixel\")\n[![linked](a.png)](note)",
+        );
+        assert_eq!(
+            reading.text,
+            "[![](attachments/Pasted%20image.png)](notia://image/attachments/Pasted%20image.png)\n\
+             [![pixel](<media/a b.png> \"A pixel\")](notia://image/media/a%20b.png)\n\
+             [![linked](a.png)](note)"
+        );
+        assert_eq!(
+            parse_image_url("notia://image/attachments/Pasted%20image.png"),
+            Some("attachments/Pasted image.png".into())
+        );
+        assert_eq!(parse_image_url("notia://note/a.png"), None);
+    }
+
+    #[test]
+    fn leaves_remote_images_and_code_images_unwrapped() {
+        let reading = to_reading_markdown("![](https://example.com/a.png)\n`![](a.png)`");
+        assert_eq!(reading.text, "![](https://example.com/a.png)\n`![](a.png)`");
     }
 
     #[test]

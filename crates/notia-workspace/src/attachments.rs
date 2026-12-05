@@ -7,8 +7,12 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
-use gpui_kit::{ClipboardEntry, ClipboardItem, Image, ImageFormat, ImageSource, SharedUri};
+use gpui_kit::{
+    App, ClickEvent, ClipboardEntry, ClipboardItem, Image, ImageFormat, ImageSource, SharedUri,
+};
 use notia_plugin::core::{Vault, VaultPath};
+
+use crate::reading::parse_image_url;
 
 const IMAGE_EXTENSIONS: &[&str] = &[
     "png", "jpg", "jpeg", "gif", "webp", "svg", "bmp", "tif", "tiff", "ico",
@@ -67,6 +71,21 @@ pub(crate) fn image_in_vault(root: PathBuf, uri: &SharedUri) -> ImageSource {
         Some(path) => ImageSource::from(path),
         None => ImageSource::from(uri.to_string()),
     }
+}
+
+/// Handles the in-app link wrapped around a rendered vault image. Primary
+/// clicks stay inert; secondary clicks open the image actions menu.
+pub(crate) fn image_action_click(url: &str, event: &ClickEvent, cx: &mut App) -> bool {
+    let Some(target) = parse_image_url(url) else {
+        return false;
+    };
+    if event.is_secondary() {
+        let position = event.position();
+        crate::with_workspace(cx, move |this, window, cx| {
+            this.open_image_menu(VaultPath::new(&target), position, window, cx);
+        });
+    }
+    true
 }
 
 /// The file a vault-relative image URL names, or `None` for a web or data URL.

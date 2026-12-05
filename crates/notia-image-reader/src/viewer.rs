@@ -5,17 +5,26 @@ use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Icon, Selectable as _, Sizable as _,
     button::{Button, ButtonVariants as _},
     h_flex,
+    input::{Input, InputState},
     scroll::ScrollableElement as _,
     v_flex,
 };
 use gpui_kit::{img, *};
 use notia_plugin::{Notia, core::VaultPath};
 
-use crate::annotate::{self, NormalizedPoint, Shape, Tool};
+use crate::annotate::{self, Ink, NormalizedPoint, Shape, Tool};
 use crate::ui;
 
 const IMAGE_EXTENSIONS: &[&str] = &[
     "png", "jpg", "jpeg", "gif", "webp", "svg", "bmp", "tif", "tiff", "ico",
+];
+const COLORS: &[(&str, &str, Ink)] = &[
+    ("red", "Red", annotate::RED),
+    ("blue", "Blue", [30, 100, 220]),
+    ("green", "Green", [20, 150, 70]),
+    ("yellow", "Yellow", [240, 180, 20]),
+    ("black", "Black", [30, 30, 30]),
+    ("white", "White", [255, 255, 255]),
 ];
 
 enum LoadState {
@@ -29,6 +38,8 @@ pub struct ImageViewer {
     abs: PathBuf,
     state: LoadState,
     tool: Tool,
+    ink: Ink,
+    text_input: Entity<InputState>,
     shapes: Vec<Shape>,
     draft: Option<Shape>,
     image_bounds: Rc<Cell<Bounds<Pixels>>>,
@@ -39,7 +50,7 @@ pub struct ImageViewer {
 }
 
 impl ImageViewer {
-    pub fn new(path: VaultPath, cx: &mut Context<Self>) -> Self {
+    pub fn new(path: VaultPath, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let vault = Notia::vault(cx);
         let abs = vault.read(cx).vault().abs_path(&path);
         let load_task = Self::spawn_load(abs.clone(), path.clone(), cx);
@@ -48,6 +59,8 @@ impl ImageViewer {
             abs,
             state: LoadState::Loading,
             tool: Tool::Pen,
+            ink: annotate::RED,
+            text_input: cx.new(|cx| InputState::new(window, cx).placeholder("Text to place")),
             shapes: Vec::new(),
             draft: None,
             image_bounds: Rc::new(Cell::new(Bounds::default())),
@@ -94,7 +107,7 @@ impl ImageViewer {
         ))
     }
 
-    fn begin_shape(&mut self, event: &MouseDownEvent, _: &mut Window, cx: &mut Context<Self>) {
+    fn begin_shape(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         if event.button != MouseButton::Left || self.saving {
             return;
         }
@@ -105,8 +118,21 @@ impl ImageViewer {
         let Some(at) = self.normalized_at(event.position) else {
             return;
         };
-        self.draft = Some(Shape::start(self.tool, at));
-        self.notice = None;
+        if self.tool == Tool::Text {
+            let text = self.text_input.read(cx).value().trim().to_string();
+            if text.is_empty() {
+                self.notice = Some("Type text in the toolbar first".into());
+            } else {
+                self.shapes.push(Shape::text(at, text, self.ink));
+                self.text_input.update(cx, |input, cx| {
+                    input.set_value("", window, cx);
+                });
+                self.notice = None;
+            }
+        } else {
+            self.draft = Some(Shape::start(self.tool, at, self.ink));
+            self.notice = None;
+        }
         cx.stop_propagation();
         cx.notify();
     }
@@ -192,8 +218,31 @@ impl ImageViewer {
             .small()
             .selected(self.tool == tool)
             .tooltip(tooltip)
-            .on_click(cx.listener(move |this, _, _, cx| {
+            .on_click(cx.listener(move |this, _, window, cx| {
                 this.tool = tool;
+                if tool == Tool::Text {
+                    this.text_input
+                        .update(cx, |input, cx| input.focus(window, cx));
+                }
+                cx.notify();
+            }))
+    }
+
+    fn color_button(
+        &self,
+        cx: &mut Context<Self>,
+        id: &'static str,
+        tooltip: &'static str,
+        color: Ink,
+    ) -> impl IntoElement {
+        Button::new((id, cx.entity_id().as_u64()))
+            .icon(Icon::new(Lucide::Circle).text_color(ink_hsla(color)))
+            .ghost()
+            .small()
+            .selected(self.ink == color)
+            .tooltip(tooltip)
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.ink = color;
                 cx.notify();
             }))
     }
@@ -220,6 +269,19 @@ impl ImageViewer {
                 "Circle",
                 Tool::Circle,
             ))
+            .child(self.tool_button(cx, "image-tool-text", Lucide::Type, "Text box", Tool::Text))
+            .child(
+                Input::new(&self.text_input)
+                    .appearance(true)
+                    .small()
+                    .w(px(140.)),
+            )
+            .child(self.color_button(cx, "image-color-red", "Red", COLORS[0].2))
+            .child(self.color_button(cx, "image-color-blue", "Blue", COLORS[1].2))
+            .child(self.color_button(cx, "image-color-green", "Green", COLORS[2].2))
+            .child(self.color_button(cx, "image-color-yellow", "Yellow", COLORS[3].2))
+            .child(self.color_button(cx, "image-color-black", "Black", COLORS[4].2))
+            .child(self.color_button(cx, "image-color-white", "White", COLORS[5].2))
             .child(
                 Button::new(("image-undo", cx.entity_id().as_u64()))
                     .icon(Icon::new(Lucide::Undo2))
@@ -248,29 +310,44 @@ impl ImageViewer {
     }
 
     fn render_ready(&self, image: Arc<Image>, cx: &mut Context<Self>) -> impl IntoElement {
-        let color = cx.theme().danger;
         let shapes = self.shapes.clone();
         let draft = self.draft.clone();
         let image_bounds = self.image_bounds.clone();
         let weak = cx.weak_entity();
         let drawing = self.draft.is_some();
+        let text_items = self
+            .shapes
+            .iter()
+            .filter_map(|shape| match shape {
+                Shape::Text { at, text, color } => Some(
+                    div()
+                        .absolute()
+                        .left(relative(at.0.clamp(0., 1.)))
+                        .top(relative(at.1.clamp(0., 1.)))
+                        .text_sm()
+                        .text_color(ink_hsla(*color))
+                        .child(text.clone())
+                        .into_any_element(),
+                ),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
         div()
             .id("image-editor-surface")
             .relative()
-            .w_full()
             .max_w_full()
             .on_mouse_down(MouseButton::Left, cx.listener(Self::begin_shape))
             .child(
                 img(ImageSource::Image(image))
-                    .w_full()
                     .max_w_full()
                     .id("image-viewer-content"),
             )
+            .children(text_items)
             .child(
                 canvas(
                     move |bounds, _, _| image_bounds.set(bounds),
                     move |bounds, _, window, _| {
-                        paint_annotations(window, bounds, &shapes, draft.as_ref(), color);
+                        paint_annotations(window, bounds, &shapes, draft.as_ref());
                         if drawing {
                             let weak_move = weak.clone();
                             window.on_mouse_event::<MouseMoveEvent>(move |event, phase, _, cx| {
@@ -332,21 +409,24 @@ fn canvas_point(bounds: Bounds<Pixels>, at: NormalizedPoint) -> Point<Pixels> {
     )
 }
 
+fn ink_hsla(color: Ink) -> Hsla {
+    rgb(((color[0] as u32) << 16) | ((color[1] as u32) << 8) | color[2] as u32).into()
+}
+
 fn paint_annotations(
     window: &mut Window,
     bounds: Bounds<Pixels>,
     shapes: &[Shape],
     draft: Option<&Shape>,
-    color: Hsla,
 ) {
     for shape in shapes.iter().chain(draft) {
         match shape {
-            Shape::Pen(points) => paint_polyline(
+            Shape::Pen { points, color } => paint_polyline(
                 window,
                 points.iter().map(|at| canvas_point(bounds, *at)).collect(),
-                color,
+                ink_hsla(*color),
             ),
-            Shape::Rectangle { start, end } => {
+            Shape::Rectangle { start, end, color } => {
                 let first = canvas_point(bounds, *start);
                 let last = canvas_point(bounds, *end);
                 paint_polyline(
@@ -358,10 +438,10 @@ fn paint_annotations(
                         point(first.x, last.y),
                         first,
                     ],
-                    color,
+                    ink_hsla(*color),
                 );
             }
-            Shape::Circle { start, end } => {
+            Shape::Circle { start, end, color } => {
                 let first = canvas_point(bounds, *start);
                 let last = canvas_point(bounds, *end);
                 let cx = (first.x.as_f32() + last.x.as_f32()) / 2.;
@@ -374,8 +454,9 @@ fn paint_annotations(
                         point(px(cx + rx * angle.cos()), px(cy + ry * angle.sin()))
                     })
                     .collect();
-                paint_polyline(window, points, color);
+                paint_polyline(window, points, ink_hsla(*color));
             }
+            Shape::Text { .. } => {}
         }
     }
 }
@@ -424,6 +505,16 @@ impl Render for ImageViewer {
             .size_full()
             .bg(theme.background)
             .child(self.render_toolbar(cx))
-            .child(div().flex_1().min_h_0().child(body).overflow_y_scrollbar())
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .p_4()
+                    .child(body)
+                    .overflow_y_scrollbar(),
+            )
     }
 }

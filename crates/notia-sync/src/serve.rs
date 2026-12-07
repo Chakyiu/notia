@@ -7,10 +7,10 @@
 //! `GET /v1/head` returns how many times the vault has changed, so a client
 //! can watch it without downloading every file.
 
-use std::io::Read as _;
+use std::{io::Read as _, net::IpAddr};
 
 use crate::{
-    SyncError,
+    IpAllowlist, SyncError,
     paths::decode_path,
     snapshot::FileRev,
     store::{Store, StoreWrite, base_hash},
@@ -32,8 +32,12 @@ impl Listener {
     }
 
     pub fn serve(self, store: Store, token: &str) {
+        self.serve_with_allowlist(store, token, &IpAllowlist::default());
+    }
+
+    pub fn serve_with_allowlist(self, store: Store, token: &str, allowlist: &IpAllowlist) {
         for request in self.server.incoming_requests() {
-            handle(&store, token, request);
+            handle(&store, token, request, allowlist);
         }
     }
 }
@@ -47,16 +51,76 @@ enum Route {
     Unknown,
 }
 
-fn handle(store: &Store, token: &str, mut request: tiny_http::Request) {
+fn handle(store: &Store, token: &str, mut request: tiny_http::Request, allowlist: &IpAllowlist) {
+    let (reply, audit) = process(store, token, &mut request, allowlist);
+    eprintln!("{}", audit.line());
+    let _ = request.respond(reply.into_response());
+}
+
+fn process(
+    store: &Store,
+    token: &str,
+    request: &mut tiny_http::Request,
+    allowlist: &IpAllowlist,
+) -> (Reply, Audit) {
     let method = method_name(request.method());
     let url = request.url().to_string();
+    let path = url.split('?').next().unwrap_or(&url).to_string();
+    let ip = request.remote_addr().map(|address| address.ip());
     let route = route(&url);
+    let allowed = match ip {
+        Some(ip) => allowlist.allows(ip),
+        None => allowlist.is_empty(),
+    };
+    let (reply, result, reason) = if allowed {
+        (
+            dispatch(store, token, method, route, request),
+            "allowed",
+            None,
+        )
+    } else {
+        (
+            Reply::error(403, "the remote IP is not on the allowlist"),
+            "rejected",
+            Some("ip_not_allowlisted"),
+        )
+    };
+    let audit = Audit {
+        ip,
+        method,
+        path,
+        status: reply.status,
+        result,
+        reason,
+    };
+    (reply, audit)
+}
 
-    let reply = dispatch(store, token, method, route, &mut request);
-    let status = reply.status;
-    let path = url.split('?').next().unwrap_or(&url);
-    eprintln!("notia-sync-server: {method} {path} {status}");
-    let _ = request.respond(reply.into_response());
+struct Audit {
+    ip: Option<IpAddr>,
+    method: &'static str,
+    path: String,
+    status: u16,
+    result: &'static str,
+    reason: Option<&'static str>,
+}
+
+impl Audit {
+    fn line(&self) -> String {
+        let ip = self
+            .ip
+            .map(|ip| ip.to_string())
+            .unwrap_or_else(|| "unknown".into());
+        let mut line = format!(
+            "notia-sync-server: audit ip={ip} event=connect result={} method={} path={} status={}",
+            self.result, self.method, self.path, self.status
+        );
+        if let Some(reason) = self.reason {
+            line.push_str(" reason=");
+            line.push_str(reason);
+        }
+        line
+    }
 }
 
 struct Reply {
@@ -414,4 +478,81 @@ pub(crate) fn start_test_server(token: &str, max_bytes: u64) -> TestServer {
     let token = token.to_string();
     std::thread::spawn(move || listener.serve(store, &token));
     TestServer { url, _dir: dir }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tiny_http::TestRequest;
+
+    fn header(name: &'static str, value: &'static str) -> tiny_http::Header {
+        tiny_http::Header::from_bytes(name.as_bytes(), value.as_bytes()).unwrap()
+    }
+
+    fn request(ip: &str) -> tiny_http::Request {
+        TestRequest::new()
+            .with_remote_addr(format!("{ip}:43110").parse().unwrap())
+            .with_path("/v1/head")
+            .with_header(header("Authorization", "Bearer secret-token"))
+            .with_header(header("X-Notia-Vault", "notes"))
+            .into()
+    }
+
+    fn process_ip(ip: &str, allowlist: IpAllowlist) -> (Reply, Audit) {
+        process_request(allowlist, request(ip))
+    }
+
+    fn process_request(allowlist: IpAllowlist, mut request: tiny_http::Request) -> (Reply, Audit) {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path(), 1024).unwrap();
+        process(&store, "secret-token", &mut request, &allowlist)
+    }
+
+    #[test]
+    fn empty_allowlist_allows_the_peer_and_audits_its_ip() {
+        let (reply, audit) = process_ip("192.0.2.20", IpAllowlist::default());
+        assert_eq!(reply.status, 200);
+        assert_eq!(audit.result, "allowed");
+        assert!(audit.line().contains("ip=192.0.2.20"));
+        assert!(!audit.line().contains("secret-token"));
+    }
+
+    #[test]
+    fn a_matching_allowlist_ip_is_allowed_and_audited() {
+        let allowlist = IpAllowlist::parse(["192.0.2.0/24"]).unwrap();
+        let (reply, audit) = process_ip("192.0.2.20", allowlist);
+        assert_eq!(reply.status, 200);
+        assert_eq!(audit.result, "allowed");
+        assert!(audit.line().contains("ip=192.0.2.20"));
+    }
+
+    #[test]
+    fn a_non_matching_ip_is_rejected_and_audited_with_the_reason() {
+        let allowlist = IpAllowlist::parse(["192.0.2.0/24"]).unwrap();
+        let (reply, audit) = process_ip("198.51.100.20", allowlist);
+        assert_eq!(reply.status, 403);
+        assert_eq!(audit.result, "rejected");
+        assert_eq!(audit.reason, Some("ip_not_allowlisted"));
+        let line = audit.line();
+        assert!(line.contains("ip=198.51.100.20"));
+        assert!(line.contains("reason=ip_not_allowlisted"));
+    }
+
+    #[test]
+    fn the_allowlist_uses_the_socket_address_not_a_forwarded_header() {
+        let forwarded =
+            tiny_http::Header::from_bytes(b"X-Forwarded-For".as_slice(), b"192.0.2.20".as_slice())
+                .unwrap();
+        let request = TestRequest::new()
+            .with_remote_addr("198.51.100.20:43110".parse().unwrap())
+            .with_path("/v1/head")
+            .with_header(header("Authorization", "Bearer secret-token"))
+            .with_header(header("X-Notia-Vault", "notes"))
+            .with_header(forwarded)
+            .into();
+        let allowlist = IpAllowlist::parse(["192.0.2.0/24"]).unwrap();
+        let (reply, audit) = process_request(allowlist, request);
+        assert_eq!(reply.status, 403);
+        assert_eq!(audit.result, "rejected");
+    }
 }

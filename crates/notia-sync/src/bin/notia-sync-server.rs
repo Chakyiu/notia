@@ -9,7 +9,7 @@
 
 use std::{env, fs, io::Write as _, path::PathBuf, process};
 
-use notia_sync::{MAX_FILE_BYTES, Store};
+use notia_sync::{IpAllowlist, MAX_FILE_BYTES, Store};
 
 fn main() {
     if let Err(error) = run() {
@@ -27,6 +27,7 @@ fn run() -> Result<(), String> {
     fs::create_dir_all(&args.data)
         .map_err(|error| format!("could not create {}: {error}", args.data.display()))?;
     let token = load_token(&args)?;
+    let allowlist = load_allowlist(&args)?;
     let store = Store::open(&args.data, args.max_bytes).map_err(|error| error.to_string())?;
     let listener = notia_sync::bind(&args.listen).map_err(|error| error.to_string())?;
     eprintln!("Listening on {}", listener.url());
@@ -34,7 +35,7 @@ fn run() -> Result<(), String> {
     eprintln!(
         "The token is the only password. Anyone who can reach this address and knows it can read and change synced files."
     );
-    listener.serve(store, &token);
+    listener.serve_with_allowlist(store, &token, &allowlist);
     Ok(())
 }
 
@@ -44,6 +45,7 @@ struct Args {
     listen: String,
     token: Option<String>,
     max_bytes: u64,
+    allowlist: Vec<String>,
 }
 
 impl Args {
@@ -56,6 +58,7 @@ impl Args {
             listen: "0.0.0.0:8787".into(),
             token: None,
             max_bytes: MAX_FILE_BYTES,
+            allowlist: Vec::new(),
         };
         let mut rest = env::args().skip(1);
         while let Some(arg) = rest.next() {
@@ -64,6 +67,7 @@ impl Args {
                 "--data" => args.data = PathBuf::from(need(&mut rest, "--data")?),
                 "--listen" => args.listen = need(&mut rest, "--listen")?,
                 "--token" => args.token = Some(need(&mut rest, "--token")?),
+                "--allow-ip" => args.allowlist.push(need(&mut rest, "--allow-ip")?),
                 "--max-bytes" => {
                     let value = need(&mut rest, "--max-bytes")?;
                     args.max_bytes = value
@@ -84,6 +88,21 @@ fn need(args: &mut impl Iterator<Item = String>, flag: &str) -> Result<String, S
     args.next()
         .filter(|value| !value.starts_with("--"))
         .ok_or_else(|| format!("{flag} needs a value"))
+}
+
+fn load_allowlist(args: &Args) -> Result<IpAllowlist, String> {
+    let entries: Vec<String> = if args.allowlist.is_empty() {
+        env::var("NOTIA_SYNC_ALLOWLIST").ok().into_iter().collect()
+    } else {
+        args.allowlist.clone()
+    };
+    let allowlist = IpAllowlist::parse(entries).map_err(|error| error.to_string())?;
+    if allowlist.is_empty() {
+        eprintln!("The IP allowlist is empty; any authenticated peer may connect.");
+    } else {
+        eprintln!("The IP allowlist is active.");
+    }
+    Ok(allowlist)
 }
 
 fn load_token(args: &Args) -> Result<String, String> {
@@ -162,11 +181,15 @@ fn print_help() {
     eprintln!(
         "\
 Usage: notia-sync-server [--data DIR] [--listen ADDR] [--token TOKEN] [--max-bytes N]
+                         [--allow-ip ADDR[/PREFIX]]...
 
   --data DIR       Folder the server keeps vaults in. Default: ./notia-sync-data
   --listen ADDR    Address to bind. Default: 0.0.0.0:8787
   --token TOKEN    Shared secret. Also read from NOTIA_SYNC_TOKEN, then from DIR/token.
                    The first run writes a token to DIR/token and prints it once.
+  --allow-ip ADDR  Exact IPv4/IPv6 address or CIDR allowed to connect. Repeatable;
+                   comma-separated values also work. Any --allow-ip replaces
+                   NOTIA_SYNC_ALLOWLIST. Empty or unset allows every authenticated peer.
   --max-bytes N    Largest accepted file, in bytes. Default: {max}
 
 In Notia, open Settings → Sync and enter the address, such as

@@ -14,6 +14,7 @@ mod note_editor;
 mod palette;
 mod palette_settings;
 mod plugin_catalog;
+mod preview_edit;
 mod reading;
 mod settings_dialog;
 mod update;

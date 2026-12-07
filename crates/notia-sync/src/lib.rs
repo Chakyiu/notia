@@ -4,6 +4,7 @@
 //! by their SHA-256. Each computer remembers the last synced hash, so a file
 //! edited on both sides since that sync keeps both copies.
 
+mod allowlist;
 mod paths;
 mod plan;
 mod snapshot;
@@ -18,6 +19,7 @@ mod sync;
 
 use std::fmt;
 
+pub use allowlist::IpAllowlist;
 pub use paths::{is_synced, parse_rel_path, require_vault_id};
 pub use snapshot::{FileRev, Manifest};
 pub use store::Store;

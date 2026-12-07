@@ -202,9 +202,17 @@ cargo build -p notia-sync --bin notia-sync-server --release
 
 The first run writes a token to `notia-sync-data/token` and prints it. In **Settings → Sync**, set the server address, such as `http://192.168.1.20:8787`, and that token. Computers that share a vault use the same vault id. Leave the id empty to use the vault folder's name.
 
+Every request is written to stderr as an audit line with the remote IP, method, path, and status, for example `notia-sync-server: audit ip=192.168.1.20 event=connect result=allowed method=GET path=/v1/manifest status=200`. Audit lines do not include tokens or credentials.
+
+Use `--allow-ip` to limit which remote socket addresses may connect. The value is an exact IPv4 or IPv6 address or a CIDR; repeat the flag or use comma-separated values. `NOTIA_SYNC_ALLOWLIST` accepts the same comma-separated list, and any `--allow-ip` flag replaces it. Empty or unset allows every authenticated peer. A non-matching peer receives `403` and the audit line ends with `reason=ip_not_allowlisted`. Forwarded headers are ignored. Example:
+
+```
+notia-sync-server --allow-ip 192.168.1.0/24 --allow-ip 2001:db8::/32
+```
+
 **Real-time sync** sends a file as soon as it is saved, and checks the server every second so an edit from another computer shows up here. The check is a small request. The files move only when something changed. Turn it on under Settings → Sync. An older server still syncs; it is checked by reading the file list instead.
 
-`docker/sync` is a Compose example. Copy `.env.example` to `.env`, set `NOTIA_SYNC_TOKEN`, and run `docker compose up --build -d` from that directory. Vaults are stored in the `sync-data` volume.
+`docker/sync` is a Compose example. Copy `.env.example` to `.env`, set `NOTIA_SYNC_TOKEN` (and optionally `NOTIA_SYNC_ALLOWLIST`), and run `docker compose up --build -d` from that directory. Vaults are stored in the `sync-data` volume. When the allowlist is non-empty, include `127.0.0.1` so the container healthcheck can connect.
 
 The token is the only password. Bind the server to a private network, or put HTTPS in front of it. Notia trusts the certificates of the system it runs on.
 

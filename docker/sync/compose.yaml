@@ -23,6 +23,7 @@ services:
       - "8787:8787"
     environment:
       NOTIA_SYNC_TOKEN: ${NOTIA_SYNC_TOKEN:?set NOTIA_SYNC_TOKEN in docker/sync/.env}
+      NOTIA_SYNC_ALLOWLIST: ${NOTIA_SYNC_ALLOWLIST:-}
     volumes:
       - sync-data:/data
     restart: unless-stopped
